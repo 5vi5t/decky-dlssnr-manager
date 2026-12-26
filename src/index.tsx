@@ -1,70 +1,148 @@
-import { ButtonItem, DropdownItem, Field, PanelSection, PanelSectionRow, SliderField, ToggleField, staticClasses } from "@decky/ui";
-import { callable, definePlugin, toaster } from "@decky/api";
-import { useEffect, useMemo, useState } from "react";
+import { ButtonItem, DropdownItem, Field, PanelSection, PanelSectionRow as Row, SliderField, ToggleField, staticClasses } from "@decky/ui";
+import { callable, definePlugin, FileSelectionType, openFilePicker, toaster } from "@decky/api";
+import { useEffect, useState } from "react";
 import { FaWandMagicSparkles } from "react-icons/fa6";
+import { configureLaunch, launchOption, promptUpdate, type Update } from "./steam";
 
-type Target = { exe: string; directory: string; architecture: "x86" | "x86_64" };
-type Game = { appid: string; name: string; install_dir: string; targets: Target[]; installed: boolean };
-type Status = { installed: boolean; integrity?: boolean; settings?: Record<string, string>; manifest?: { directory: string } };
-const listGames = callable<[], { games: Game[] }>("list_games");
-const install = callable<[appid: string, exe: string, model: string, backup: boolean, antiCheatAcknowledged: boolean], { message: string; launch_option: string }>("install");
-const remove = callable<[appid: string], { message: string; preserved: string[] }>("remove");
-const getStatus = callable<[appid: string], Status>("get_status");
-const saveSettings = callable<[appid: string, settings: Record<string, string>], { settings: Record<string, string> }>("save_settings");
+type Settings = Record<string, string>;
+type Target = { exe: string; architecture: string };
+type Game = { appid: string; name: string; install_dir: string };
+type Library = { games: Game[]; home: string; version: string };
+type Status = { installed: boolean; integrity?: boolean; settings?: Settings; targets?: Target[]; manifest?: { directory: string; gpu?: string } };
+const listGames = callable<[], Library>("list_games");
+const install = callable<[string, string, string, boolean, boolean, string, boolean], { message: string }>("install");
+const remove = callable<[string], { message: string; preserved: string[] }>("remove");
+const getStatus = callable<[string], Status>("get_status");
+const saveSettings = callable<[string, Settings], { settings: Settings }>("save_settings");
+const checkUpdate = callable<[], { message?: string; version?: string; url?: string }>("check_update");
+const prepareUpdate = callable<[string], Update>("prepare_update");
 
 function Content() {
-  const [games, setGames] = useState<Game[]>([]);
+  const [library, setLibrary] = useState<Library>({ games: [], home: "", version: "" });
   const [appid, setAppid] = useState("");
   const [exe, setExe] = useState("");
+  const [gpu, setGpu] = useState("");
   const [model, setModel] = useState("");
   const [replace, setReplace] = useState(false);
-  const [antiCheatAcknowledged, setAntiCheatAcknowledged] = useState(false);
-  const [status, setStatus] = useState<Status>({ installed: false });
-  const [message, setMessage] = useState("Game must be closed before installing or removing.");
-  const selected = useMemo(() => games.find((game) => game.appid === appid), [games, appid]);
+  const [confirmed, setConfirmed] = useState(false);
+  const [status, setStatus] = useState<Status>();
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState("");
+  const [release, setRelease] = useState<{version?: string; url?: string}>({});
+  const game = library.games.find(g => g.appid === appid);
+  const targets = status?.targets ?? [];
+  const settings = status?.settings ?? {};
 
-  const refresh = async () => {
-    const result = await listGames(); setGames(result.games);
-    const next = appid && result.games.some((game) => game.appid === appid) ? appid : result.games[0]?.appid || "";
-    setAppid(next);
-  };
-  useEffect(() => { void refresh().catch((error) => setMessage(String(error))); }, []);
-  useEffect(() => {
-    if (!selected) { setExe(""); return; }
-    setExe((current) => selected.targets.some((target) => target.exe === current) ? current : selected.targets[0]?.exe || "");
-    void getStatus(selected.appid).then(setStatus).catch((error) => setMessage(String(error)));
-  }, [selected?.appid]);
-  const toastError = (error: unknown) => { const text = error instanceof Error ? error.message : String(error); setMessage(text); toaster.toast({ title: "DLSSNR Manager", body: text }); };
-  const apply = async () => { try { if (!appid || !exe || !model) throw new Error("Choose a game EXE and your local nvngx_dlssnr.dll/zip."); const result = await install(appid, exe, model, replace, antiCheatAcknowledged); setMessage(`${result.message} Launch option: ${result.launch_option}`); setStatus(await getStatus(appid)); } catch (error) { toastError(error); } };
-  const uninstall = async () => { try { const result = await remove(appid); setMessage(result.message + (result.preserved.length ? " Modified files were preserved." : "")); setStatus(await getStatus(appid)); } catch (error) { toastError(error); } };
-  const update = async (values: Record<string, string>) => { try { const result = await saveSettings(appid, values); setStatus((current) => ({ ...current, settings: result.settings })); setMessage("Saved. Settings apply on the next game launch."); } catch (error) { toastError(error); } };
-  const settings = status.settings || {};
-  return <PanelSection title="DLSSNR Manager">
-    <PanelSectionRow><Field>{message}</Field></PanelSectionRow>
-    <PanelSectionRow><DropdownItem rgOptions={games.map((game) => ({ label: game.name, data: game.appid }))} selectedOption={appid} onChange={(option) => setAppid(String(option.data))}>Installed Steam game</DropdownItem></PanelSectionRow>
-    <PanelSectionRow><DropdownItem rgOptions={(selected?.targets || []).map((target) => ({ label: `${target.exe.split("/").pop()} (${target.architecture})`, data: target.exe }))} selectedOption={exe} onChange={(option) => setExe(String(option.data))}>Game executable</DropdownItem></PanelSectionRow>
-    <PanelSectionRow><ButtonItem onClick={() => void refresh()}>Refresh library</ButtonItem></PanelSectionRow>
-    {status.installed ? <>
-      <PanelSectionRow><Field>Managed target: {status.manifest?.directory}{status.integrity === false ? " — files changed outside this plugin" : ""}</Field></PanelSectionRow>
-      <PanelSectionRow><DropdownItem rgOptions={[{ label: "100% · best quality", data: "1" }, { label: "75% · quality", data: "0.75" }, { label: "50% · balanced", data: "0.5" }, { label: "25% · fastest", data: "0.25" }]} selectedOption={settings.WorkingScale || "1"} onChange={(option) => void update({ WorkingScale: String(option.data) })}>Model resolution</DropdownItem></PanelSectionRow>
-      <PanelSectionRow><DropdownItem rgOptions={[{ label: "1 · recommended", data: "1" }, { label: "2 · much slower", data: "2" }]} selectedOption={settings.Passes || "1"} onChange={(option) => void update({ Passes: String(option.data) })}>Model passes</DropdownItem></PanelSectionRow>
-      <PanelSectionRow><ToggleField checked={settings.Enabled === "1"} onChange={(value: boolean) => void update({ Enabled: value ? "1" : "0" })}>Enable preprocess</ToggleField></PanelSectionRow>
-      <PanelSectionRow><DropdownItem rgOptions={["off", "auto", "fixed"].map((value) => ({ label: value, data: value }))} selectedOption={settings.Exposure || "off"} onChange={(option) => void update({ Exposure: String(option.data) })}>Exposure</DropdownItem></PanelSectionRow>
-      <PanelSectionRow><SliderField label="Exposure bias" value={Number(settings.ExposureBias || "0")} min={-8} max={8} step={0.1} showValue editableValue valueSuffix=" EV" onChange={(value) => void update({ ExposureBias: String(value) })} /></PanelSectionRow>
-      <PanelSectionRow><DropdownItem rgOptions={["none", "neutral", "reinhard", "filmic", "gt", "aces", "agx"].map((value) => ({ label: value, data: value }))} selectedOption={settings.Curve || "none"} onChange={(option) => void update({ Curve: String(option.data) })}>Display curve</DropdownItem></PanelSectionRow>
-      <PanelSectionRow><SliderField label="Contrast" value={Number(settings.Contrast || "1")} min={0.5} max={2} step={0.01} showValue editableValue onChange={(value) => void update({ Contrast: String(value) })} /></PanelSectionRow>
-      <PanelSectionRow><SliderField label="Saturation" value={Number(settings.Saturation || "1")} min={0.05} max={2} step={0.01} showValue editableValue onChange={(value) => void update({ Saturation: String(value) })} /></PanelSectionRow>
-      <PanelSectionRow><ToggleField checked={settings.Sound !== "0"} onChange={(value: boolean) => void update({ Sound: value ? "1" : "0" })}>Toggle sound</ToggleField></PanelSectionRow>
-      <PanelSectionRow><ButtonItem onClick={() => void uninstall()}>Remove from this game</ButtonItem></PanelSectionRow>
-    </> : <>
-      <PanelSectionRow><Field>⚠️ Do not use with online, competitive, or anti-cheat protected games. Close the game before installing.</Field></PanelSectionRow>
-      <PanelSectionRow><Field>DLSS 5 model source: choose your own local NVIDIA DLL/zip. This plugin never ships, downloads, uploads, or retains NVIDIA model files.</Field></PanelSectionRow>
-      <PanelSectionRow><input value={model} onChange={(event) => setModel(event.target.value)} placeholder="/home/deck/Downloads/nvngx_dlssnr.dll" style={{ width: "100%" }} /></PanelSectionRow>
-      <PanelSectionRow><ToggleField checked={antiCheatAcknowledged} onChange={setAntiCheatAcknowledged}>I confirm this is offline and has no anti-cheat</ToggleField></PanelSectionRow>
-      <PanelSectionRow><ToggleField checked={replace} onChange={setReplace}>Back up and replace colliding injection files</ToggleField></PanelSectionRow>
-      <PanelSectionRow><ButtonItem onClick={() => void apply()}>Install into selected game</ButtonItem></PanelSectionRow>
-    </>}
-  </PanelSection>;
+  function fail(error: unknown) {
+    const text = error instanceof Error ? error.message : String(error);
+    setMessage(text);
+    toaster.toast({ title: "DLSSNR Manager", body: text });
+  }
+  async function run(label: string, action: () => Promise<void>) {
+    if (busy) return;
+    setBusy(label);
+    try { await action(); } catch (error) { fail(error); } finally { setBusy(""); }
+  }
+  async function select(id: string) {
+    setAppid(id); setStatus(undefined); setExe(""); setConfirmed(false); setReplace(false);
+    if (!id) return;
+    const next = await getStatus(id);
+    setStatus(next);
+    setExe(next.targets?.[0]?.exe ?? "");
+  }
+  async function refresh() {
+    const result = await listGames();
+    setLibrary(result);
+    setMessage(result.games.length ? "" : "No installed Steam games found.");
+    await select(result.games.some(g => g.appid === appid) ? appid : result.games[0]?.appid ?? "");
+  }
+  useEffect(() => { void run("Reading Steam library…", refresh); }, []);
+
+  async function apply(download: boolean) {
+    const result = await install(appid, exe, download ? "" : model, replace, confirmed, gpu, download);
+    setMessage(`${result.message} ${await configureLaunch(appid, true)}`);
+    await select(appid);
+  }
+  async function uninstall() {
+    const result = await remove(appid);
+    const preserved = result.preserved.length ? ` Kept ${result.preserved.length} modified files.` : "";
+    setMessage(`${result.message}${preserved} ${await configureLaunch(appid, false)}`);
+    await select(appid);
+  }
+  function update(key: string, value: string) {
+    void run("Saving…", async () => {
+      const result = await saveSettings(appid, { [key]: value });
+      setStatus(current => current && { ...current, settings: result.settings });
+      setMessage("Saved to dlssnr-amd.ini.");
+    });
+  }
+  const slider = (key: string, label: string, min: number, max: number, step: number) =>
+    <Row><SliderField label={label} disabled={!!busy} value={Number(settings[key] ?? min)} min={min} max={max} step={step}
+      showValue editableValue onChange={value => update(key, String(value))} /></Row>;
+  const choice = (key: string, label: string, options: string[]) =>
+    <Row><DropdownItem label={label} disabled={!!busy} rgOptions={options.map(data => ({ label: data, data }))}
+      selectedOption={settings[key]} onChange={({data}) => update(key, data)} /></Row>;
+  const canInstall = !busy && !!exe && !!gpu && confirmed;
+  return <>
+    <PanelSection title="DLSSNR Manager">
+      {(busy || message) && <Row><Field>{busy || message}</Field></Row>}
+      {!!library.games.length && <Row><DropdownItem label="Installed Steam game" disabled={!!busy}
+        rgOptions={library.games.map(g => ({ label: g.name, data: g.appid }))} selectedOption={appid}
+        onChange={({data}) => void run("Scanning game…", async () => { setMessage(""); await select(data); })} /></Row>}
+      <Row><ButtonItem disabled={!!busy} onClick={() => void run("Refreshing…", refresh)}>Refresh library</ButtonItem></Row>
+    </PanelSection>
+    {status?.installed && <PanelSection title={`DLSSNR-AMD · ${status.manifest?.gpu?.toUpperCase() ?? "RDNA4"}`}>
+      <Row><Field>{status.manifest?.directory}</Field></Row>
+      <Row><Field>Steam: {launchOption}</Field></Row>
+      {!status.integrity && <Row><Field>Some files changed outside Decky or are missing.</Field></Row>}
+      {!!settings.ApplyModel && <>
+        <Row><ToggleField label="Apply neural rendering" disabled={!!busy} checked={settings.ApplyModel === "true"} onChange={v => update("ApplyModel", String(v))} /></Row>
+        {slider("Intensity", "NR intensity", 0, 2, 0.05)}
+        <Row><DropdownItem label="Model resolution" disabled={!!busy} rgOptions={[1, .75, .5, .25].map(data => ({label: `${data * 100}%`, data}))}
+          selectedOption={Number(settings.WorkingScale)} onChange={({data}) => update("WorkingScale", String(data))} /></Row>
+        {choice("Passes", "Model passes", ["1", "2"])}
+        <Row><ToggleField label="Preprocess" disabled={!!busy} checked={settings.Enabled === "1"} onChange={v => update("Enabled", v ? "1" : "0")} /></Row>
+        {choice("Exposure", "Exposure", ["off", "auto", "fixed"])}
+        {slider("ExposureBias", "Exposure bias (EV)", -8, 8, 0.1)}
+        {choice("Curve", "Display curve", ["none", "neutral", "reinhard", "filmic", "gt", "aces", "agx"])}
+        {slider("Contrast", "Contrast", .5, 2, .01)}
+        {slider("Saturation", "Saturation", .05, 2, .01)}
+        <Row><ToggleField label="Toggle sound" disabled={!!busy} checked={settings.Sound === "1"} onChange={v => update("Sound", v ? "1" : "0")} /></Row>
+      </>}
+      <Row><ButtonItem disabled={!!busy} description="Close the game first." onClick={() => void run("Removing…", uninstall)}>Remove from this game</ButtonItem></Row>
+    </PanelSection>}
+    {status && !status.installed && <PanelSection title="Install · ReShade / Proton">
+      {!targets.length ? <Row><Field>No compatible Windows EXE found.</Field></Row> : <>
+        <Row><DropdownItem label="Game executable" disabled={!!busy} rgOptions={targets.map(t => ({ label: `${t.exe.slice((game?.install_dir.length ?? 0) + 1)} (${t.architecture})`, data: t.exe }))}
+          selectedOption={exe} onChange={({data}) => { setExe(data); setConfirmed(false); setReplace(false); }} /></Row>
+        <Row><DropdownItem label="Radeon GPU" disabled={!!busy} strDefaultLabel="Choose GPU" selectedOption={gpu}
+          rgOptions={[{label: "RDNA 3 · RX 7000", data: "rdna3"}, {label: "RDNA 4 · RX 9000", data: "rdna4"}]}
+          onChange={({data}) => setGpu(data)} /></Row>
+        <Row><Field>Not for Steam Deck’s built-in RDNA 2 GPU. Use offline D3D10–12 games only. Empty Steam launch options will be configured automatically.</Field></Row>
+        <Row><ToggleField disabled={!!busy} label="Game closed, offline, no anti-cheat" checked={confirmed} onChange={setConfirmed} /></Row>
+        <Row><ToggleField disabled={!!busy} label="Back up and replace existing files" checked={replace} onChange={setReplace} /></Row>
+        <Row><ButtonItem disabled={!canInstall} description="Download 310.8.0 from RankFTW/rhi-repo on GitHub (109 MB). Only if entitled to use it."
+          onClick={() => void run("Downloading and verifying the model, then extracting locally. This may take several minutes…", () => apply(true))}>Download and install</ButtonItem></Row>
+        <Row><ButtonItem disabled={!!busy} description={model || "Or use your own 310.8.0 DLL or ZIP."} onClick={() => void run("Choosing file…", async () => {
+          const file = await openFilePicker(FileSelectionType.FILE, library.home, true, true, undefined, ["dll", "zip"]);
+          setModel(file.realpath || file.path);
+        })}>Choose local file</ButtonItem></Row>
+        {model && <Row><ButtonItem disabled={!canInstall} onClick={() => void run("Verifying and extracting locally…", () => apply(false))}>Install local model</ButtonItem></Row>}
+      </>}
+    </PanelSection>}
+    <PanelSection title={`Plugin updates · ${library.version}`}>
+      <Row><ButtonItem disabled={!!busy} onClick={() => void run("Checking GitHub…", async () => {
+        setRelease({});
+        const result = await checkUpdate();
+        setRelease(result); setMessage(result.message ?? `Version ${result.version} available.`);
+      })}>Check GitHub for updates</ButtonItem></Row>
+      {release.version && <Row><ButtonItem disabled={!!busy} description={window.DeckyBackend?.call ? "Decky will ask for confirmation." : release.url}
+        onClick={() => void run("Downloading and verifying plugin…", async () => {
+          await promptUpdate(await prepareUpdate(release.version!));
+          setMessage("Confirm the update in Decky.");
+        })}>Update to {release.version}</ButtonItem></Row>}
+    </PanelSection>
+  </>;
 }
 
 export default definePlugin(() => ({ name: "DLSSNR Manager", titleView: <div className={staticClasses.Title}>DLSSNR Manager</div>, content: <Content />, icon: <FaWandMagicSparkles /> }));

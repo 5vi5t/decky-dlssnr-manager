@@ -1,12 +1,13 @@
 {
   "name": "decky-dlssnr-manager",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Reversible local DLSSNR-ReShade installs for Steam games from Decky Loader.",
   "scripts": {
     "build": "rollup -c",
     "package": "bash scripts/package-plugin.sh",
+    "test": "python3 -m unittest discover -s tests -v && node --experimental-strip-types --test tests/*.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "license": "MIT",

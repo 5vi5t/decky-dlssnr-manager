@@ -3,21 +3,46 @@
 from __future__ import annotations
 
 import argparse
+import filecmp
 import shutil
 import tarfile
 import tempfile
 from pathlib import Path
 
-KEEP = ("dlssnr-amd", "reshade", "model-tools", "ini")
 
-
-def safe_extract(archive: tarfile.TarFile, destination: Path) -> None:
-    root = destination.resolve()
-    for member in archive.getmembers():
-        target = (root / member.name).resolve()
-        if target != root and root not in target.parents:
-            raise ValueError(f"unsafe archive member: {member.name}")
-    archive.extractall(destination, filter="data")
+def assemble(archive: Path, output: Path) -> None:
+    # The network depends on the GPU; ReShade on PE bitness; only the add-on
+    # depends on both. Never silently overwrite differing shared assets.
+    gpu = "rdna3" if "-rdna3-" in archive.name else "rdna4"
+    arch = "x86_64" if "x86_64" in archive.name else "x86" if "i686" in archive.name else None
+    if not arch:
+        raise ValueError(f"cannot determine architecture: {archive}")
+    with tempfile.TemporaryDirectory() as work, tarfile.open(archive, "r:gz") as tar:
+        root = Path(work)
+        for member in tar:
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"invalid archive member: {member.name}")
+            if Path(member.name).name.casefold() in {"dlssnr.bin", "nvngx_dlssnr.dll"}:
+                raise ValueError("refusing to package an NVIDIA model or DLL")
+        tar.extractall(root, filter="data")
+        for folder in ("dlssnr-amd", "reshade", "model-tools", "ini"):
+            if not (root / folder).is_dir():
+                raise ValueError(f"upstream package missing {folder}")
+            for source in (root / folder).rglob("*"):
+                if not source.is_file():
+                    continue
+                base = output
+                if folder == "dlssnr-amd":
+                    base /= gpu
+                elif folder == "reshade":
+                    base = output / gpu / arch if source.suffix in {".addon32", ".addon64"} else output / arch
+                dest = base / source.relative_to(root)
+                if dest.exists():
+                    if not filecmp.cmp(source, dest, shallow=False):
+                        raise ValueError(f"conflicting shared runtime asset: {dest}")
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, dest)
 
 
 def main() -> None:
@@ -25,27 +50,12 @@ def main() -> None:
     parser.add_argument("archives", nargs="+", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    output = args.output.resolve()
-    shutil.rmtree(output, ignore_errors=True)
-    for archive in args.archives:
-        name = archive.name
-        architecture = "x86_64" if "x86_64" in name else "x86" if "i686" in name else None
-        if not architecture:
-            raise ValueError(f"cannot determine architecture: {archive}")
-        with tempfile.TemporaryDirectory() as work:
-            root = Path(work)
-            with tarfile.open(archive, "r:gz") as tar:
-                safe_extract(tar, root)
-            if any(path.name == "dlssnr.bin" for path in root.rglob("dlssnr.bin")):
-                raise ValueError("refusing to package an NVIDIA model")
-            destination = output / architecture
-            for relative in KEEP:
-                source = root / relative
-                if not source.exists():
-                    raise ValueError(f"upstream package missing {relative}")
-                shutil.copytree(source, destination / relative, dirs_exist_ok=True)
-    if any(path.name == "dlssnr.bin" for path in output.rglob("dlssnr.bin")):
-        raise ValueError("model exclusion check failed")
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as work:
+        for archive in args.archives:
+            assemble(archive, Path(work))
+        if args.output.exists():
+            shutil.rmtree(args.output)
+        Path(work).rename(args.output)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 {
   "name": "DLSSNR Manager",
   "author": "bit-bot-bit",
-  "flags": ["_root"],
+  "flags": [],
   "api_version": 1,
   "publish": {
     "tags": ["steam", "reshade", "dlssnr", "proton"],

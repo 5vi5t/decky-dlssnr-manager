@@ -4,23 +4,30 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd -- "$root"
 test -f dist/index.js || { echo 'run pnpm build first' >&2; exit 1; }
 test -d runtime || { echo 'runtime assets are produced by GitHub Actions' >&2; exit 1; }
-if find runtime -type f -name 'dlssnr.bin' -print -quit | grep -q .; then
-  echo 'refusing to package NVIDIA model data' >&2; exit 1
-fi
 mkdir -p release
 version=$(node -p "require('./package.json').version")
 python3 - "$root" "release/decky-dlssnr-manager-v$version.zip" <<'PY'
-import os, sys, zipfile
-root, output = map(os.path.abspath, sys.argv[1:])
-include = ('dist', 'runtime', 'main.py', 'plugin.json', 'package.json', 'README.md', 'LICENSE', 'THIRD_PARTY.md')
+from pathlib import Path
+import sys, zipfile
+root, output = map(Path, sys.argv[1:])
+include = ('dist/index.js', 'runtime', 'main.py', 'plugin.json', 'package.json', 'README.md', 'LICENSE', 'THIRD_PARTY.md')
+files = []
+for item in include:
+    path = root / item
+    files.extend(path.rglob('*') if path.is_dir() else [path])
+for path in files:
+    if path.is_symlink() or path.name.casefold() in {'nvngx_dlssnr.dll', 'dlssnr.bin'}:
+        sys.exit(f'Refusing to package {path}')
+for gpu in ('rdna3', 'rdna4'):
+    for arch, bits in (('x86', 32), ('x86_64', 64)):
+        folder = root / 'runtime'
+        for asset in (f'{arch}/reshade/dxgi.dll', f'{gpu}/{arch}/reshade/dlssnr_amd.addon{bits}',
+                      'model-tools/extract_model.sh', 'ini/dlssnr-amd-addon.ini', f'{gpu}/dlssnr-amd/shaders/shader-constants.txt'):
+            if not (folder / asset).is_file():
+                sys.exit(f'Missing runtime asset: {folder / asset}')
 with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-    for item in include:
-        path = os.path.join(root, item)
-        if os.path.isfile(path):
-            archive.write(path, item)
-        else:
-            for directory, _, files in os.walk(path):
-                for filename in sorted(files):
-                    full = os.path.join(directory, filename)
-                    archive.write(full, os.path.relpath(full, root))
+    for path in sorted(files):
+        if not path.is_dir() and '__pycache__' not in path.parts:
+            archive.write(path, Path('decky-dlssnr-manager') / path.relative_to(root))
+print(output)
 PY
